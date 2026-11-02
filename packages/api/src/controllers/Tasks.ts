@@ -16,7 +16,7 @@ export class Tasks {
 	@Post()
 	// public async handleTasks(req: Request, res: Response) {
 	public async handleTasksApi(req: Request, res: Response) {
-		await (new Tasks().handleTasks());
+		await new Tasks().handleTasks();
 		return res.status(200).json({ success: true });
 	}
 
@@ -37,153 +37,179 @@ export class Tasks {
 		}
 	}
 
+	// Every task row carries a full copy of its campaign body. Loading a whole 20k campaign
+	// queue at once took over 1GB and got the API OOM-killed in its 500Mi pod; 100 per batch
+	// peaks around 90MB.
+	private static readonly BATCH_SIZE = 100;
+
 	private async runDueTasks() {
-		const tasks = await prisma.task.findMany({
-			where: { runBy: { lte: new Date() } },
-			orderBy: { runBy: "asc" },
-			include: {
-				action: { include: { template: true, notevents: true } },
-				campaign: true,
-				contact: true,
-			},
-		});
+		// Fixed for the whole run, so failed sends rescheduled during it are not picked up again.
+		const cutoff = new Date();
+		let after: { runBy: Date; id: string } | undefined;
 
 		let sent = 0;
 		let failed = 0;
 		let lastError = "";
 		const touchedCampaigns = new Map<string, string>();
 
-		for (const task of tasks) {
-			const { action, campaign, contact } = task;
+		while (true) {
+			// Keyset pagination on (runBy, id): each batch starts after the last task seen, so the
+			// run always moves forward even though sent tasks are deleted along the way.
+			const tasks = await prisma.task.findMany({
+				where: {
+					runBy: { lte: cutoff },
+					...(after && {
+						OR: [{ runBy: { gt: after.runBy } }, { runBy: after.runBy, id: { gt: after.id } }],
+					}),
+				},
+				orderBy: [{ runBy: "asc" }, { id: "asc" }],
+				take: Tasks.BATCH_SIZE,
+				include: {
+					action: { include: { template: true, notevents: true } },
+					campaign: true,
+					contact: true,
+				},
+			});
 
-			if (campaign) {
-				touchedCampaigns.set(campaign.id, campaign.projectId);
+			if (tasks.length === 0) {
+				break;
 			}
 
-			const project = await ProjectService.id(contact.projectId);
+			const last = tasks[tasks.length - 1];
+			after = { runBy: last.runBy, id: last.id };
 
-			// If the project does not exist or is disabled, delete all tasks
-			if (!project) {
-				await prisma.task.deleteMany({
-					where: {
-						contact: {
-							projectId: contact.projectId,
-						},
-					},
-				});
-				continue;
-			}
+			for (const task of tasks) {
+				const { action, campaign, contact } = task;
 
-			let subject = "";
-			let body = "";
-
-			let email = "";
-			let name = "";
-
-			if (action) {
-				const { template, notevents } = action;
-
-				if (notevents.length > 0) {
-					const triggers = await ContactService.triggers(contact.id);
-					if (notevents.some((e) => triggers.some((t) => t.contactId === contact.id && t.eventId === e.id))) {
-						await prisma.task.delete({ where: { id: task.id } });
-						continue;
-					}
+				if (campaign) {
+					touchedCampaigns.set(campaign.id, campaign.projectId);
 				}
 
-				email = project.verified && project.email ? template.email ?? project.email : "";
-				name = template.from ?? project.from ?? project.name;
+				const project = await ProjectService.id(contact.projectId);
 
-				({ subject, body } = EmailService.format({
-					subject: template.subject,
-					body: template.body,
-					data: {
-						plunk_id: contact.id,
-						plunk_email: contact.email,
-						...JSON.parse(contact.data ?? "{}"),
-					},
-				}));
-			} else if (campaign) {
-				email = project.verified && project.email ? campaign.email ?? project.email : "";
-				name = campaign.from ?? project.from ?? project.name;
-
-				({ subject, body } = EmailService.format({
-					subject: campaign.subject,
-					body: campaign.body,
-					data: {
-						plunk_id: contact.id,
-						plunk_email: contact.email,
-						...JSON.parse(contact.data ?? "{}"),
-					},
-				}));
-			}
-
-			try {
-				const { messageId } = await EmailService.send({
-					from: {
-						name,
-						email,
-					},
-					to: [contact.email],
-					content: {
-						subject,
-						html: EmailService.compile({
-							content: body,
-							footer: {
-								unsubscribe: campaign ? true : !!action && action.template.type === "MARKETING",
-							},
+				// If the project does not exist or is disabled, delete all tasks
+				if (!project) {
+					await prisma.task.deleteMany({
+						where: {
 							contact: {
-								id: contact.id,
+								projectId: contact.projectId,
 							},
-							project: {
-								name: project.name,
-							},
-							isHtml: (campaign && campaign.style === "HTML") ?? (!!action && action.template.style === "HTML"),
-						}),
-					},
-				});
+						},
+					});
+					continue;
+				}
 
-				const emailData: {
-					messageId: string;
-					contactId: string;
-					actionId?: string;
-					campaignId?: string;
-				} = {
-					messageId,
-					contactId: contact.id,
-				};
+				let subject = "";
+				let body = "";
+
+				let email = "";
+				let name = "";
 
 				if (action) {
-					emailData.actionId = action.id;
+					const { template, notevents } = action;
+
+					if (notevents.length > 0) {
+						const triggers = await ContactService.triggers(contact.id);
+						if (notevents.some((e) => triggers.some((t) => t.contactId === contact.id && t.eventId === e.id))) {
+							await prisma.task.delete({ where: { id: task.id } });
+							continue;
+						}
+					}
+
+					email = project.verified && project.email ? (template.email ?? project.email) : "";
+					name = template.from ?? project.from ?? project.name;
+
+					({ subject, body } = EmailService.format({
+						subject: template.subject,
+						body: template.body,
+						data: {
+							plunk_id: contact.id,
+							plunk_email: contact.email,
+							...JSON.parse(contact.data ?? "{}"),
+						},
+					}));
 				} else if (campaign) {
-					emailData.campaignId = campaign.id;
+					email = project.verified && project.email ? (campaign.email ?? project.email) : "";
+					name = campaign.from ?? project.from ?? project.name;
+
+					({ subject, body } = EmailService.format({
+						subject: campaign.subject,
+						body: campaign.body,
+						data: {
+							plunk_id: contact.id,
+							plunk_email: contact.email,
+							...JSON.parse(contact.data ?? "{}"),
+						},
+					}));
 				}
 
-				await prisma.email.create({ data: emailData });
-
-				await prisma.task.delete({ where: { id: task.id } });
-
-				sent++;
-				signale.success(`Task completed for ${contact.email} from ${project.name}`);
-			} catch (e) {
-				failed++;
-				lastError = (e as Error).message;
-
-				signale.error(`Send FAILED for ${contact.email} from ${project.name}: ${lastError}`);
-
-				// Deliberately no email row: campaign counts must not show a failed send
-				// as delivered. Retry with a backoff, then give up so we do not hammer
-				// the provider forever on a permanent error. Measured from createdAt, so the
-				// window is 48h: a campaign sent with the 24h delay option first runs 24h+
-				// after its tasks were created and still needs time left to retry.
-				if (dayjs().diff(task.createdAt, "hour") >= 48) {
-					await prisma.task.delete({ where: { id: task.id } });
-					signale.warn(`Giving up on ${contact.email} from ${project.name} after 48h in the queue`);
-				} else {
-					await prisma.task.update({
-						where: { id: task.id },
-						data: { runBy: dayjs().add(15, "minute").toDate() },
+				try {
+					const { messageId } = await EmailService.send({
+						from: {
+							name,
+							email,
+						},
+						to: [contact.email],
+						content: {
+							subject,
+							html: EmailService.compile({
+								content: body,
+								footer: {
+									unsubscribe: campaign ? true : !!action && action.template.type === "MARKETING",
+								},
+								contact: {
+									id: contact.id,
+								},
+								project: {
+									name: project.name,
+								},
+								isHtml: (campaign && campaign.style === "HTML") ?? (!!action && action.template.style === "HTML"),
+							}),
+						},
 					});
+
+					const emailData: {
+						messageId: string;
+						contactId: string;
+						actionId?: string;
+						campaignId?: string;
+					} = {
+						messageId,
+						contactId: contact.id,
+					};
+
+					if (action) {
+						emailData.actionId = action.id;
+					} else if (campaign) {
+						emailData.campaignId = campaign.id;
+					}
+
+					await prisma.email.create({ data: emailData });
+
+					await prisma.task.delete({ where: { id: task.id } });
+
+					sent++;
+					signale.success(`Task completed for ${contact.email} from ${project.name}`);
+				} catch (e) {
+					failed++;
+					lastError = (e as Error).message;
+
+					signale.error(`Send FAILED for ${contact.email} from ${project.name}: ${lastError}`);
+
+					// Deliberately no email row: campaign counts must not show a failed send
+					// as delivered. Retry with a backoff, then give up so we do not hammer
+					// the provider forever on a permanent error. Measured from createdAt, so the
+					// window is 48h: a campaign sent with the 24h delay option first runs 24h+
+					// after its tasks were created and still needs time left to retry.
+					if (dayjs().diff(task.createdAt, "hour") >= 48) {
+						await prisma.task.delete({ where: { id: task.id } });
+						signale.warn(`Giving up on ${contact.email} from ${project.name} after 48h in the queue`);
+					} else {
+						await prisma.task.update({
+							where: { id: task.id },
+							data: { runBy: dayjs().add(15, "minute").toDate() },
+						});
+					}
 				}
 			}
 		}

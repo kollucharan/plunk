@@ -99,6 +99,18 @@ server.app.use((error: Error, req: Request, res: Response, _next: NextFunction) 
 	});
 });
 
+// A stray rejected promise would otherwise kill the whole API. Log it and keep serving.
+process.on("unhandledRejection", (reason) => {
+	signale.error("Unhandled promise rejection:", reason);
+});
+
+// After an uncaught exception the process state is unknown, so log it and exit.
+// deployment/entry.sh restarts the API when it exits.
+process.on("uncaughtException", (error) => {
+	signale.fatal("Uncaught exception, exiting:", error);
+	process.exit(1);
+});
+
 void prisma.$connect().then(() => {
 	server.app.listen(4000, () => {
 		task.start();
